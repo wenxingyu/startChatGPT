@@ -22,6 +22,11 @@ swiftc -swift-version 5 -O -target "$swift_target" -framework AppKit \
     -module-cache-path "$output/swift-module-cache" \
     native/macos/main.swift -o "$output/startChatGPT-ui"
 
+arch="${swift_target%%-*}"
+for binary in "$output/startChatGPT" "$output/startChatGPT-ui"; do
+    lipo "$binary" -verify_arch "$arch"
+done
+
 # Tests must run on the matching host architecture; builds can cross-compile.
 host="$(rustc -vV | sed -n 's/^host: //p')"
 if [[ "$host" == "$target" ]]; then

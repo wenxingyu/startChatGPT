@@ -6,7 +6,8 @@
 
 ## 构建与安装
 
-- 在 Apple Silicon 和 Intel 构建机分别运行 `bash build-macos.sh <target>`。
+- GitHub Actions 默认在 Intel Mac 上构建两种架构，校验启动器和界面组件的架构与签名，并运行 Intel 原生测试。
+- 要运行 Apple Silicon 原生测试，在 Actions 中手动运行 `Build Windows and macOS apps`，选择 `main` 并勾选 `native_arm64`。也可在对应架构的 Mac 上运行 `bash build-macos.sh <target>`。
 - 确认 Rust 测试、Swift 原生组件自检、签名校验和 ZIP 打包通过。
 - 解压 ZIP，将 `.app` 放入 Applications，通过 Finder 打开，确认原生组件能够运行。
 - 确认 Finder 和 Launchpad 显示 ChatGPT 图标，应用包内包含 `chatgpt.icns` 且 Info.plist 声明该图标。

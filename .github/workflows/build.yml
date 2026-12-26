@@ -6,6 +6,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      native_arm64:
+        description: Run macOS tests on Apple Silicon instead of Intel
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,7 +20,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
@@ -37,45 +42,44 @@ jobs:
         run: cargo build --release --locked
 
       - name: Upload unsigned executable
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: startChatGPT-windows-x64-unsigned
           path: target/release/startChatGPT.exe
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            arch: aarch64
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-            arch: x86_64
+    name: Build macOS (Intel and Apple Silicon)
+    # Cross-compile both packages on one host so releases do not queue for ARM runners.
+    runs-on: ${{ inputs.native_arm64 && 'macos-15' || 'macos-15-intel' }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Build and test native macOS app
-        run: bash ./build-macos.sh '${{ matrix.target }}'
+      - name: Build Intel app and run tests on the matching host
+        run: bash ./build-macos.sh x86_64-apple-darwin
 
-      - name: Upload macOS app
-        uses: actions/upload-artifact@v4
+      - name: Build Apple Silicon app and run tests on the matching host
+        run: bash ./build-macos.sh aarch64-apple-darwin
+
+      - name: Upload Intel app
+        uses: actions/upload-artifact@v7
         with:
-          name: startChatGPT-macos-${{ matrix.arch }}
-          path: target/${{ matrix.target }}/release/startChatGPT-macos-${{ matrix.arch }}.zip
+          name: startChatGPT-macos-x86_64
+          path: target/x86_64-apple-darwin/release/startChatGPT-macos-x86_64.zip
+          if-no-files-found: error
+
+      - name: Upload Apple Silicon app
+        uses: actions/upload-artifact@v7
+        with:
+          name: startChatGPT-macos-aarch64
+          path: target/aarch64-apple-darwin/release/startChatGPT-macos-aarch64.zip
           if-no-files-found: error
 
   release:
@@ -87,16 +91,16 @@ jobs:
       contents: write
     steps:
       - name: Check out release notes
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download Windows executable
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: startChatGPT-windows-x64-unsigned
           path: release
 
       - name: Download macOS apps
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: startChatGPT-macos-*
           path: release
