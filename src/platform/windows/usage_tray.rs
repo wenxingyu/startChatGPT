@@ -405,14 +405,14 @@ fn tooltip(state: &usage::State) -> String {
         });
     }
     for window in state.windows.iter().flatten() {
-        // Use digit-width spaces for percentages in the proportional system font.
-        let percent = format!("{:3.0}", window.remaining).replace(' ', "\u{2007}");
-        let gap = if window.minutes == 10080 {
-            "　　"
-        } else {
-            "　"
+        // Match the digit and space in "5 小时". A full-width space fills the second Han cell.
+        let period = match window.minutes {
+            10080 => "7 天　".to_owned(),
+            _ => window.period(),
         };
-        tip.push_str(&format!("\n{}{gap}{percent}%", window.period()));
+        // The Windows Chinese UI font renders U+2007 as a regular space.
+        let percent = format!("{:3.0}", window.remaining).replace(' ', "  ");
+        tip.push_str(&format!("\n{period}　{percent}%"));
         if let Some(reset) = window.resets_at.and_then(local_time) {
             tip.push_str(&format!("　{reset} 重置"));
         }
@@ -668,11 +668,11 @@ mod tests {
         assert_ne!(short, weekly);
         assert_eq!(
             tooltip(&state),
-            format!("Codex 剩余额度\n5 小时　\u{2007}77%　{short} 重置\n每周　　\u{2007}96%")
+            format!("Codex 剩余额度\n5 小时　  77%　{short} 重置\n7 天　　  96%")
         );
         state.windows[1].as_mut().unwrap().resets_at = Some(1_736_294_400);
         let tip = tooltip(&state);
-        assert!(tip.ends_with(&format!("每周　　\u{2007}96%　{weekly} 重置")));
+        assert!(tip.ends_with(&format!("7 天　　  96%　{weekly} 重置")));
         assert!(tip.encode_utf16().count() <= 127);
         assert!(local_time(u64::MAX).is_none());
     }
@@ -697,7 +697,7 @@ mod tests {
         };
         assert_eq!(
             tooltip(&state),
-            "Codex 剩余额度（刷新失败）\n5 小时　\u{2007}\u{2007}5%\n每周　　100%"
+            "Codex 剩余额度（刷新失败）\n5 小时　    5%\n7 天　　100%"
         );
     }
 
