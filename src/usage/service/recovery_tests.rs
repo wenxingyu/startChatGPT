@@ -7,6 +7,7 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 fn mock_command(mode: &str, release: &Path) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -141,15 +142,16 @@ fn verify_recovery(mode: &'static str, manual: bool) {
         if manual {
             action.send(Action::Refresh).unwrap();
         }
-        wait_state(
-            &state,
-            Duration::from_secs(if manual { 5 } else { 55 }),
-            |s| {
-                !s.stale()
-                    && s.error.is_none()
-                    && s.windows[0].as_ref().is_some_and(|w| w.remaining == 63.0)
-            },
-        )?;
+        let timeout = if manual {
+            Duration::from_secs(5)
+        } else {
+            REFRESH_INTERVAL + Duration::from_secs(10)
+        };
+        wait_state(&state, timeout, |s| {
+            !s.stale()
+                && s.error.is_none()
+                && s.windows[0].as_ref().is_some_and(|w| w.remaining == 63.0)
+        })?;
         if connections.load(Ordering::SeqCst) != 2 {
             return Err("expected exactly one reconnect".into());
         }

@@ -4,6 +4,8 @@ mod discovery;
 mod model;
 mod service;
 
+pub(crate) const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub(crate) use model::State;
 #[cfg(any(windows, test))]
 pub(crate) use model::Window;

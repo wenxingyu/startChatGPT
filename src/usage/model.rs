@@ -18,12 +18,16 @@ impl Window {
         }
     }
 
-    pub(crate) fn description(&self) -> String {
+    pub(crate) fn period(&self) -> String {
         match self.minutes {
-            10080 => "每周额度".into(),
-            n if n % 60 == 0 => format!("{} 小时额度", n / 60),
-            n => format!("{} 分钟额度", n),
+            10080 => "每周".into(),
+            n if n % 60 == 0 => format!("{} 小时", n / 60),
+            n => format!("{} 分钟", n),
         }
+    }
+
+    pub(crate) fn description(&self) -> String {
+        format!("{}额度", self.period())
     }
 }
 

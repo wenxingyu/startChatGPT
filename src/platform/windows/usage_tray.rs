@@ -7,11 +7,12 @@ use std::{
     ptr::{null, null_mut},
     sync::{Arc, Mutex, mpsc::Sender},
     thread,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::LibraryLoader::*,
+    System::{LibraryLoader::*, Time::*},
     UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
 };
 
@@ -24,7 +25,6 @@ struct Ui {
     action: Sender<usage::Action>,
     added: bool,
     restart: u32,
-    details_open: bool,
     last_render: Option<RenderKey>,
     app: Option<PathBuf>,
     watching_app: bool,
@@ -32,8 +32,7 @@ struct Ui {
 
 #[derive(Clone, Eq, PartialEq)]
 struct RenderKey {
-    values: [Option<i32>; 2],
-    stale: bool,
+    tooltip: String,
     size: i32,
 }
 thread_local! { static UI: RefCell<Option<Ui>> = const { RefCell::new(None) }; }
@@ -88,7 +87,6 @@ pub(super) fn run(app: &Path, proxy: ProxySetting, exit_with_app: bool) -> Resul
                     action: worker_action.clone(),
                     added: false,
                     restart: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
-                    details_open: false,
                     last_render: None,
                     app: exit_with_app.then(|| app.to_owned()),
                     watching_app: false,
@@ -371,17 +369,67 @@ unsafe fn make_icon(state: &usage::State, size: i32) -> HICON {
     }
 }
 
+fn local_time(seconds: u64) -> Option<String> {
+    // FILETIME counts 100 ns intervals since 1601, resetsAt counts seconds since 1970.
+    let ticks = seconds
+        .checked_add(11_644_473_600)?
+        .checked_mul(10_000_000)?;
+    let file_time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    unsafe {
+        if FileTimeToSystemTime(&file_time, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) == 0
+        {
+            return None;
+        }
+    }
+    Some(format!(
+        "{:02}/{:02} {:02}:{:02}",
+        local.wMonth, local.wDay, local.wHour, local.wMinute
+    ))
+}
+
+fn tooltip(state: &usage::State) -> String {
+    let mut tip = String::from("Codex 剩余额度");
+    if state.stale() {
+        tip.push_str(if state.error.is_some() {
+            "（刷新失败）"
+        } else if state.updated.is_some() {
+            "（数据已过期）"
+        } else {
+            "（正在连接…）"
+        });
+    }
+    for window in state.windows.iter().flatten() {
+        // Use digit-width spaces for percentages in the proportional system font.
+        let percent = format!("{:3.0}", window.remaining).replace(' ', "\u{2007}");
+        let gap = if window.minutes == 10080 {
+            "　　"
+        } else {
+            "　"
+        };
+        tip.push_str(&format!("\n{}{gap}{percent}%", window.period()));
+        if let Some(reset) = window.resets_at.and_then(local_time) {
+            tip.push_str(&format!("　{reset} 重置"));
+        }
+    }
+    tip
+}
+
+fn current_state() -> usage::State {
+    UI.with(|ui| ui.borrow().as_ref().unwrap().state.lock().unwrap().clone())
+}
+
 unsafe fn update(hwnd: HWND) -> bool {
     unsafe {
-        let state = UI.with(|ui| ui.borrow().as_ref().unwrap().state.lock().unwrap().clone());
+        let state = current_state();
         let size = icon_size(hwnd);
         let key = RenderKey {
-            values: state.windows.each_ref().map(|window| {
-                window
-                    .as_ref()
-                    .map(|window| window.remaining.round() as i32)
-            }),
-            stale: state.stale(),
+            tooltip: tooltip(&state),
             size,
         };
         let unchanged = UI.with(|ui| {
@@ -403,23 +451,12 @@ unsafe fn update(hwnd: HWND) -> bool {
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = CALLBACK;
         data.hIcon = icon;
-        let mut tip = String::from("Codex 剩余额度");
-        for window in state.windows.iter().flatten() {
-            tip.push_str(&format!(
-                "\n{}：{:.0}%",
-                window.description(),
-                window.remaining
-            ));
-        }
-        if state.stale() {
-            tip.push_str(if state.updated.is_some() {
-                "\n数据已过期"
-            } else {
-                "\n正在连接 / 暂无数据"
-            });
-        }
-        tip.push_str("\n左键详情 · 右键菜单");
-        for (dst, src) in data.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
+        for (dst, src) in data
+            .szTip
+            .iter_mut()
+            .take(127)
+            .zip(key.tooltip.encode_utf16())
+        {
             *dst = src;
         }
         let added = UI.with(|ui| ui.borrow().as_ref().unwrap().added);
@@ -442,40 +479,32 @@ unsafe fn update(hwnd: HWND) -> bool {
     }
 }
 
-unsafe fn details(hwnd: HWND) {
-    unsafe {
-        // MessageBox runs a nested message loop, so tray callbacks can re-enter
-        // this function before the first dialog has closed.
-        let already_open = UI.with(|ui| {
-            let mut ui = ui.borrow_mut();
-            let ui = ui.as_mut().unwrap();
-            let open = ui.details_open;
-            ui.details_open = true;
-            open
-        });
-        if already_open {
-            let dialog = GetLastActivePopup(hwnd);
-            if dialog != hwnd && IsWindowVisible(dialog) != 0 {
-                SetForegroundWindow(dialog);
-            }
-            return;
+fn refresh() {
+    UI.with(|ui| {
+        if let Some(ui) = ui.borrow().as_ref() {
+            let _ = ui.action.send(usage::Action::Refresh);
         }
-        let state = UI.with(|ui| ui.borrow().as_ref().unwrap().state.lock().unwrap().clone());
-        let text = super::usage_widget::details(&state)
-            .replace("左键拖动位置 · 右键打开菜单", "托盘数字为短期剩余百分比");
-        SetForegroundWindow(hwnd);
-        MessageBoxW(
-            hwnd,
-            wide(&text).as_ptr(),
-            wide("Codex 额度").as_ptr(),
-            MB_OK,
-        );
-        UI.with(|ui| {
-            if let Some(ui) = ui.borrow_mut().as_mut() {
-                ui.details_open = false;
-            }
-        });
+    });
+}
+
+fn menu_status(state: &usage::State) -> Vec<String> {
+    let updated = match state.updated {
+        Some(t) => {
+            let elapsed = t.elapsed();
+            SystemTime::now()
+                .checked_sub(elapsed)
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .and_then(|time| local_time(time.as_secs()))
+                .unwrap_or_else(|| format!("{} 秒前", elapsed.as_secs()))
+        }
+        None if state.error.is_some() => "暂无".into(),
+        None => "正在连接…".into(),
+    };
+    let mut lines = vec![format!("上次成功更新：{updated}")];
+    if let Some(error) = &state.error {
+        lines.push(format!("刷新失败：{}", error.replace('&', "&&")));
     }
+    lines
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -522,12 +551,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             }
             CALLBACK => {
                 match l as u32 {
-                    WM_LBUTTONUP => details(hwnd),
+                    WM_LBUTTONUP => refresh(),
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
                         let menu = CreatePopupMenu();
-                        AppendMenuW(menu, MF_STRING, 1, wide("立即刷新").as_ptr());
-                        AppendMenuW(menu, MF_STRING, 2, wide("额度详情").as_ptr());
+                        for line in menu_status(&current_state()) {
+                            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&line).as_ptr());
+                        }
                         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                        AppendMenuW(menu, MF_STRING, 1, wide("立即刷新").as_ptr());
                         AppendMenuW(menu, MF_STRING, 3, wide("退出额度显示").as_ptr());
                         let mut point: POINT = zeroed();
                         GetCursorPos(&mut point);
@@ -543,15 +574,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                         );
                         DestroyMenu(menu);
                         match choice {
-                            1 => UI.with(|ui| {
-                                let _ = ui
-                                    .borrow()
-                                    .as_ref()
-                                    .unwrap()
-                                    .action
-                                    .send(usage::Action::Refresh);
-                            }),
-                            2 => details(hwnd),
+                            1 => refresh(),
                             3 => {
                                 DestroyWindow(hwnd);
                             }
@@ -581,6 +604,102 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn left_click_sends_a_refresh_request() {
+        let (action, requests) = std::sync::mpsc::channel();
+        UI.with(|ui| {
+            *ui.borrow_mut() = Some(Ui {
+                state: Arc::default(),
+                action,
+                added: true,
+                restart: 0,
+                last_render: None,
+                app: None,
+                watching_app: false,
+            });
+        });
+        unsafe {
+            window_proc(null_mut(), CALLBACK, 1, WM_LBUTTONUP as LPARAM);
+        }
+        UI.with(|ui| ui.borrow_mut().take());
+        assert!(matches!(requests.try_recv(), Ok(usage::Action::Refresh)));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn menu_keeps_last_success_on_failure_and_clears_error_on_recovery() {
+        let mut state = usage::State::default();
+        assert_eq!(menu_status(&state), ["上次成功更新：正在连接…"]);
+        state.error = Some("Codex 连接已断开".into());
+        assert_eq!(
+            menu_status(&state),
+            ["上次成功更新：暂无", "刷新失败：Codex 连接已断开"]
+        );
+        state.updated = Some(std::time::Instant::now());
+        let failed = menu_status(&state);
+        assert!(failed[0].starts_with("上次成功更新："));
+        assert!(failed[0].contains('/'));
+        assert_eq!(failed[1], "刷新失败：Codex 连接已断开");
+        state.error = None;
+        assert_eq!(menu_status(&state).len(), 1);
+    }
+
+    #[test]
+    fn tooltip_shows_each_available_reset_even_when_percentages_stay_the_same() {
+        let mut state = usage::State {
+            windows: [
+                Some(usage::Window {
+                    remaining: 77.0,
+                    minutes: 300,
+                    resets_at: Some(1_735_689_600),
+                }),
+                Some(usage::Window {
+                    remaining: 96.0,
+                    minutes: 10080,
+                    resets_at: None,
+                }),
+            ],
+            updated: Some(std::time::Instant::now()),
+            error: None,
+        };
+        let short = local_time(1_735_689_600).unwrap();
+        let weekly = local_time(1_736_294_400).unwrap();
+        assert_ne!(short, weekly);
+        assert_eq!(
+            tooltip(&state),
+            format!("Codex 剩余额度\n5 小时　\u{2007}77%　{short} 重置\n每周　　\u{2007}96%")
+        );
+        state.windows[1].as_mut().unwrap().resets_at = Some(1_736_294_400);
+        let tip = tooltip(&state);
+        assert!(tip.ends_with(&format!("每周　　\u{2007}96%　{weekly} 重置")));
+        assert!(tip.encode_utf16().count() <= 127);
+        assert!(local_time(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn tooltip_pads_percentages_and_marks_stale_values_in_the_title() {
+        let state = usage::State {
+            windows: [
+                Some(usage::Window {
+                    remaining: 5.0,
+                    minutes: 300,
+                    resets_at: None,
+                }),
+                Some(usage::Window {
+                    remaining: 100.0,
+                    minutes: 10080,
+                    resets_at: None,
+                }),
+            ],
+            updated: Some(std::time::Instant::now()),
+            error: Some("连接已断开".into()),
+        };
+        assert_eq!(
+            tooltip(&state),
+            "Codex 剩余额度（刷新失败）\n5 小时　\u{2007}\u{2007}5%\n每周　　100%"
+        );
+    }
 
     unsafe fn icon_pixels(remaining: f64, size: i32) -> Vec<u32> {
         unsafe {

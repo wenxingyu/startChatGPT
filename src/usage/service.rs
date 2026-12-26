@@ -1,5 +1,6 @@
 //! Refresh cached quota state and reconnect without blocking the UI state lock.
 use super::{
+    REFRESH_INTERVAL,
     bridge::Bridge,
     model::{State, parse},
 };
@@ -7,7 +8,7 @@ use crate::config::ProxySetting;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub(crate) enum Action {
     Refresh,
@@ -66,7 +67,7 @@ fn start_with_connector(
             if failed {
                 bridge = None;
             }
-            match rx.recv_timeout(Duration::from_secs(45)) {
+            match rx.recv_timeout(REFRESH_INTERVAL) {
                 Ok(Action::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 _ => {}
             }

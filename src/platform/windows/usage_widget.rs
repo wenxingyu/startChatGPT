@@ -310,7 +310,7 @@ unsafe fn paint(hwnd: HWND) {
     }
 }
 
-pub(super) fn details(state: &usage::State) -> String {
+fn details(state: &usage::State) -> String {
     let mut lines = vec!["Codex 账户额度（剩余）".to_string()];
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -337,7 +337,10 @@ pub(super) fn details(state: &usage::State) -> String {
     if let Some(error) = &state.error {
         lines.push(error.clone());
     }
-    lines.push("每 45 秒刷新 · 左键拖动位置 · 右键打开菜单".into());
+    lines.push(format!(
+        "每 {} 秒刷新 · 左键拖动位置 · 右键打开菜单",
+        usage::REFRESH_INTERVAL.as_secs()
+    ));
     lines.join("\n")
 }
 

@@ -31,7 +31,7 @@ src/
     │   ├── memory.rs             # Windows 空闲工作集释放
     │   ├── settings.rs           # 原生代理设置窗口
     │   ├── splash.rs             # 启动动画及绘制
-    │   ├── usage_tray.rs         # 系统托盘图标、菜单及详情窗口
+    │   ├── usage_tray.rs         # 系统托盘图标、悬停提示及右键菜单
     │   └── usage_widget.rs       # 额度小窗及详情文本
     ├── macos.rs                  # macOS 入口
     └── macos/
@@ -78,7 +78,7 @@ cargo build --release --locked
 纯逻辑单元测试与实现放在同一文件的 `#[cfg(test)] mod tests` 中。
 额度恢复测试属于 `usage::service::recovery_tests`，无需访问账号或网络；
 其中 `mock_server` 是供测试启动的子进程入口，普通测试运行时保持 ignored。
-请求超时和自动重连测试分别使用真实的 15 秒超时与 45 秒刷新间隔。
+请求超时和自动重连测试分别使用真实的 15 秒超时与 60 秒刷新间隔。
 Windows 的桌面激活测试仍需安装 ChatGPT，保持 ignored，仅在明确需要时单独运行。
 
 模块重组不改变二进制名称、Cargo 依赖、配置文件格式、命令行接口或 Swift JSON
