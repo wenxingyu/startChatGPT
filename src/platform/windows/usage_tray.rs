@@ -16,6 +16,10 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
 };
 
+mod details;
+mod hover;
+mod menu;
+
 const CALLBACK: u32 = WM_APP + 20;
 const USAGE_UPDATED: u32 = WM_APP + 21;
 const APP_EXITED: u32 = WM_APP + 22;
@@ -28,6 +32,8 @@ struct Ui {
     last_render: Option<RenderKey>,
     app: Option<PathBuf>,
     watching_app: bool,
+    details: HWND,
+    hover: HWND,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -90,6 +96,8 @@ pub(super) fn run(app: &Path, proxy: ProxySetting, exit_with_app: bool) -> Resul
                     last_render: None,
                     app: exit_with_app.then(|| app.to_owned()),
                     watching_app: false,
+                    details: null_mut(),
+                    hover: null_mut(),
                 })
             });
             action = Some(worker_action);
@@ -461,6 +469,12 @@ unsafe fn update(hwnd: HWND) -> bool {
         }
         let added = UI.with(|ui| ui.borrow().as_ref().unwrap().added);
         let ok = Shell_NotifyIconW(if added { NIM_MODIFY } else { NIM_ADD }, &data) != 0;
+        if ok && !added {
+            // Keep szTip for accessibility and legacy Explorer. Version 4 replaces
+            // the standard tooltip with NIN_POPUPOPEN / NIN_POPUPCLOSE callbacks.
+            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            Shell_NotifyIconW(NIM_SETVERSION, &data);
+        }
         UI.with(|ui| {
             let mut ui = ui.borrow_mut();
             let ui = ui.as_mut().unwrap();
@@ -487,8 +501,8 @@ fn refresh() {
     });
 }
 
-fn menu_status(state: &usage::State) -> Vec<String> {
-    let updated = match state.updated {
+fn last_update(state: &usage::State) -> String {
+    match state.updated {
         Some(t) => {
             let elapsed = t.elapsed();
             SystemTime::now()
@@ -499,18 +513,57 @@ fn menu_status(state: &usage::State) -> Vec<String> {
         }
         None if state.error.is_some() => "暂无".into(),
         None => "正在连接…".into(),
-    };
-    let mut lines = vec![format!("上次成功更新：{updated}")];
+    }
+}
+
+fn menu_status(state: &usage::State) -> Vec<String> {
+    let mut lines = vec![format!("上次成功更新：{}", last_update(state))];
     if let Some(error) = &state.error {
         lines.push(format!("刷新失败：{}", error.replace('&', "&&")));
     }
     lines
 }
 
+// Keep Explorer's native menu available if the layered renderer is unavailable.
+unsafe fn native_menu(owner: HWND) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        for line in menu_status(&current_state()) {
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&line).as_ptr());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, 1, wide("立即刷新").as_ptr());
+        AppendMenuW(menu, MF_STRING, 3, wide("退出额度显示").as_ptr());
+        let mut point: POINT = zeroed();
+        GetCursorPos(&mut point);
+        SetForegroundWindow(owner);
+        let choice = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            point.x,
+            point.y,
+            0,
+            owner,
+            null(),
+        );
+        DestroyMenu(menu);
+        match choice {
+            1 => refresh(),
+            3 => {
+                DestroyWindow(owner);
+            }
+            _ => {}
+        }
+        PostMessageW(owner, WM_NULL, 0, 0);
+    }
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let restart = UI.with(|ui| ui.borrow().as_ref().map(|ui| ui.restart));
         if restart == Some(message) && message != 0 {
+            hover::close();
+            menu::close();
             UI.with(|ui| {
                 let mut ui = ui.borrow_mut();
                 let ui = ui.as_mut().unwrap();
@@ -522,6 +575,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         }
         match message {
             USAGE_UPDATED => {
+                details::redraw();
+                hover::redraw();
                 update(hwnd);
                 0
             }
@@ -546,47 +601,49 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 0
             }
             WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                hover::close();
+                menu::close();
                 update(hwnd);
                 0
             }
             CALLBACK => {
-                match l as u32 {
-                    WM_LBUTTONUP => refresh(),
-                    WM_RBUTTONUP | WM_CONTEXTMENU => {
-                        let menu = CreatePopupMenu();
-                        for line in menu_status(&current_state()) {
-                            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&line).as_ptr());
-                        }
-                        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                        AppendMenuW(menu, MF_STRING, 1, wide("立即刷新").as_ptr());
-                        AppendMenuW(menu, MF_STRING, 3, wide("退出额度显示").as_ptr());
-                        let mut point: POINT = zeroed();
-                        GetCursorPos(&mut point);
-                        SetForegroundWindow(hwnd);
-                        let choice = TrackPopupMenu(
-                            menu,
-                            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                            point.x,
-                            point.y,
-                            0,
-                            hwnd,
-                            null(),
-                        );
-                        DestroyMenu(menu);
-                        match choice {
-                            1 => refresh(),
-                            3 => {
-                                DestroyWindow(hwnd);
-                            }
-                            _ => {}
-                        }
-                        PostMessageW(hwnd, WM_NULL, 0, 0);
+                // Version 4 packs the icon ID in the high word of lParam.
+                let event = l as u32 & 0xffff;
+                let legacy = l as u32 >> 16 == 0;
+                if matches!(
+                    event,
+                    NIN_POPUPCLOSE
+                        | WM_LBUTTONDOWN
+                        | WM_LBUTTONUP
+                        | WM_RBUTTONDOWN
+                        | WM_RBUTTONUP
+                        | WM_CONTEXTMENU
+                        | NIN_SELECT
+                ) || event == (NIN_SELECT | NINF_KEY)
+                {
+                    hover::close();
+                }
+                match event {
+                    NIN_POPUPOPEN if !menu::is_open() => hover::show(hwnd),
+                    WM_LBUTTONUP => details::show(hwnd),
+                    // NIN_KEYSELECT is NIN_SELECT | NINF_KEY.
+                    e if e == (NIN_SELECT | NINF_KEY) => details::show(hwnd),
+                    NIN_SELECT
+                        if UI.with(|ui| {
+                            ui.borrow().as_ref().is_some_and(|ui| ui.details.is_null())
+                        }) =>
+                    {
+                        details::show(hwnd)
+                    }
+                    e if e == WM_CONTEXTMENU || (legacy && e == WM_RBUTTONUP) => {
+                        menu::open(hwnd);
                     }
                     _ => {}
                 }
                 0
             }
             WM_DESTROY => {
+                hover::close();
                 let mut data: NOTIFYICONDATAW = zeroed();
                 data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
                 data.hWnd = hwnd;
@@ -606,7 +663,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn left_click_sends_a_refresh_request() {
+    fn manual_refresh_sends_one_request() {
         let (action, requests) = std::sync::mpsc::channel();
         UI.with(|ui| {
             *ui.borrow_mut() = Some(Ui {
@@ -617,11 +674,11 @@ mod tests {
                 last_render: None,
                 app: None,
                 watching_app: false,
+                details: null_mut(),
+                hover: null_mut(),
             });
         });
-        unsafe {
-            window_proc(null_mut(), CALLBACK, 1, WM_LBUTTONUP as LPARAM);
-        }
+        refresh();
         UI.with(|ui| ui.borrow_mut().take());
         assert!(matches!(requests.try_recv(), Ok(usage::Action::Refresh)));
         assert!(requests.try_recv().is_err());
