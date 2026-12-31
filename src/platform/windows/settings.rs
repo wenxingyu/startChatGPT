@@ -1,27 +1,54 @@
 use crate::config::{DEFAULT_PROXY, ProxySetting};
-use std::mem::zeroed;
+use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::LibraryLoader::*,
-    UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{
+        Controls::*,
+        HiDpi::*,
+        Input::KeyboardAndMouse::*,
+        Shell::{DefSubclassProc, SetWindowSubclass},
+        WindowsAndMessaging::*,
+    },
 };
 
-const WINDOW_WIDTH: i32 = 580;
-const WINDOW_HEIGHT: i32 = 290;
+mod draw;
+use super::panel;
+
+const WIDTH: i32 = 432;
+const HEIGHT: i32 = 302;
 const ID_SAVE: u16 = 1001;
 const ID_CANCEL: u16 = 1002;
 const ID_DIRECT: u16 = 1003;
 const ID_DEFAULT: u16 = 1004;
+const ID_PROXY: u16 = 1005;
+const ID_CLOSE: u16 = 1006;
+const ID_ADDRESS: u16 = 1007;
 
+// Logical coordinates shared by creation and per-monitor DPI changes.
+const CONTROLS: [(u16, &str, [i32; 4]); 7] = [
+    (ID_PROXY, "使用代理", [24, 76, 188, 38]),
+    (ID_DIRECT, "直接连接", [220, 76, 188, 38]),
+    (ID_ADDRESS, "", [60, 166, 336, 20]),
+    (ID_DEFAULT, "恢复默认", [316, 122, 92, 28]),
+    (ID_CANCEL, "取消", [194, 244, 86, 36]),
+    (ID_SAVE, "保存并启动", [290, 244, 118, 36]),
+    (ID_CLOSE, "关闭", [384, 14, 32, 32]),
+];
+
+#[derive(Default)]
 struct State {
-    edit: HWND,
-    direct: HWND,
-    direct_checked: bool,
-    dpi: u32,
+    direct: bool,
+    error: Option<String>,
     result: Option<ProxySetting>,
     finished: bool,
+    render_failed: bool,
+    font: HFONT,
+    shadow: HWND,
+    hover: u16,
+    keyboard: bool,
 }
 
 pub(super) fn shift_pressed() -> bool {
@@ -30,62 +57,233 @@ pub(super) fn shift_pressed() -> bool {
 
 pub(super) fn show(current: &ProxySetting) -> Result<Option<ProxySetting>, String> {
     unsafe {
-        SetProcessDPIAware();
-        let dpi = GetDpiForSystem().max(96);
-        let window_width = scale(WINDOW_WIDTH, dpi);
-        let window_height = scale(WINDOW_HEIGHT, dpi);
-        let instance = GetModuleHandleW(null());
-        let class_name = wide("StartChatGPTSettings");
-        let class = WNDCLASSW {
-            style: 0,
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance,
-            hIcon: LoadImageW(
-                instance,
-                std::ptr::without_provenance(1),
-                IMAGE_ICON,
-                scale(32, dpi),
-                scale(32, dpi),
-                LR_SHARED,
-            ),
-            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: std::ptr::without_provenance_mut((COLOR_BTNFACE + 1) as usize),
-            lpszClassName: class_name.as_ptr(),
+        let mut point = POINT::default();
+        GetCursorPos(&mut point);
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
             ..zeroed()
         };
-        RegisterClassW(&class);
-
-        let mut state = State {
-            edit: null_mut(),
-            direct: null_mut(),
-            direct_checked: matches!(current, ProxySetting::Direct),
-            dpi,
-            result: None,
-            finished: false,
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return Err("无法获取显示器信息".into());
+        }
+        let mut dpi = 0;
+        let mut dy = 0;
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy) != 0 {
+            dpi = GetDpiForSystem();
+        }
+        let width = scale(WIDTH, dpi);
+        let height = scale(HEIGHT, dpi);
+        let x = info.rcWork.left + (info.rcWork.right - info.rcWork.left - width) / 2;
+        let y = info.rcWork.top + (info.rcWork.bottom - info.rcWork.top - height) / 2;
+        let instance = GetModuleHandleW(null());
+        let name = wide("StartChatGPTSettings");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            hIcon: LoadIconW(instance, std::ptr::without_provenance(1)),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: name.as_ptr(),
+            ..zeroed()
         };
-        let x = (GetSystemMetrics(0) - window_width) / 2;
-        let y = (GetSystemMetrics(1) - window_height) / 2;
-        let hwnd = CreateWindowExW(
-            WS_EX_APPWINDOW,
-            class_name.as_ptr(),
-            wide("startChatGPT 代理设置").as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return Err("无法注册设置窗口".into());
+        }
+
+        // Keep the native edit and its caret on a normal window. Its transparent
+        // owner supplies only the shadow and never receives mouse input.
+        let shadow = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            wide("STATIC").as_ptr(),
+            null(),
+            WS_POPUP,
             x,
             y,
-            window_width,
-            window_height,
+            width,
+            height,
             null_mut(),
             null_mut(),
             instance,
+            null(),
+        );
+        let mut state = State {
+            direct: matches!(current, ProxySetting::Direct),
+            shadow,
+            ..Default::default()
+        };
+        let hwnd = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            name.as_ptr(),
+            wide("startChatGPT 代理设置").as_ptr(),
+            WS_POPUP | WS_CLIPCHILDREN,
+            x,
+            y,
+            width,
+            height,
+            shadow,
             null_mut(),
+            instance,
+            null(),
         );
         if hwnd.is_null() {
+            if !shadow.is_null() {
+                DestroyWindow(shadow);
+            }
             return Err("无法创建代理设置窗口".into());
         }
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut state as *mut State) as isize);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw mut state) as isize);
+        let result = run(hwnd, instance, current, &raw mut state);
+        if IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
+        }
+        if !shadow.is_null() {
+            DestroyWindow(shadow);
+        }
+        if !state.font.is_null() {
+            DeleteObject(state.font);
+        }
+        result?;
+        if state.render_failed {
+            return Err("无法绘制代理设置窗口，请检查 Windows 图形组件。".into());
+        }
+        Ok(state.result)
+    }
+}
 
+unsafe fn run(
+    hwnd: HWND,
+    instance: HINSTANCE,
+    current: &ProxySetting,
+    state: *mut State,
+) -> Result<(), String> {
+    unsafe {
+        for (id, label, _) in CONTROLS {
+            let (class, text, style) = if id == ID_ADDRESS {
+                (
+                    "EDIT",
+                    current.proxy_url().unwrap_or(DEFAULT_PROXY),
+                    ES_AUTOHSCROLL as u32,
+                )
+            } else {
+                ("BUTTON", label, BS_OWNERDRAW as u32)
+            };
+            let child = CreateWindowExW(
+                0,
+                wide(class).as_ptr(),
+                wide(text).as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
+                0,
+                0,
+                1,
+                1,
+                hwnd,
+                std::ptr::without_provenance_mut(id as usize),
+                instance,
+                null(),
+            );
+            if child.is_null() {
+                return Err("无法创建设置控件".into());
+            }
+            if id != ID_ADDRESS {
+                SetWindowSubclass(child, Some(button_proc), id as usize, 0);
+            }
+        }
+        layout(hwnd, state);
+        let edit = GetDlgItem(hwnd, ID_ADDRESS as i32);
+        EnableWindow(edit, (!(*state).direct).into());
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(if (*state).direct {
+            GetDlgItem(hwnd, ID_DIRECT as i32)
+        } else {
+            edit
+        });
+        let mut msg: MSG = zeroed();
+        while !(*state).finished {
+            let status = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if status == -1 {
+                return Err("无法读取设置窗口消息".into());
+            }
+            if status == 0 {
+                break;
+            }
+            if msg.message == WM_KEYDOWN {
+                match msg.wParam as u16 {
+                    VK_ESCAPE => {
+                        DestroyWindow(hwnd);
+                        continue;
+                    }
+                    VK_TAB => {
+                        (*state).keyboard = true;
+                        let next = GetNextDlgTabItem(hwnd, GetFocus(), shift_pressed().into());
+                        SetFocus(next);
+                        continue;
+                    }
+                    VK_RETURN => {
+                        let id = GetDlgCtrlID(GetFocus()) as u16;
+                        command(
+                            hwnd,
+                            state,
+                            if id == ID_ADDRESS || id == 0 {
+                                ID_SAVE
+                            } else {
+                                id
+                            },
+                        );
+                        continue;
+                    }
+                    VK_A if GetKeyState(VK_CONTROL as i32) < 0 && GetFocus() == edit => {
+                        SendMessageW(edit, EM_SETSEL, 0, -1);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if msg.message == WM_LBUTTONDOWN {
+                (*state).keyboard = false;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Ok(())
+    }
+}
+
+unsafe fn align_shadow(hwnd: HWND, state: *mut State, repaint: bool) {
+    unsafe {
+        let shadow = (*state).shadow;
+        if shadow.is_null() {
+            return;
+        }
+        let mut r = RECT::default();
+        GetWindowRect(hwnd, &mut r);
+        let pad = scale(panel::PAD, GetDpiForWindow(hwnd));
+        SetWindowPos(
+            shadow,
+            hwnd,
+            r.left - pad,
+            r.top - pad,
+            r.right - r.left + pad * 2,
+            r.bottom - r.top + pad * 2,
+            SWP_NOACTIVATE,
+        );
+        if repaint {
+            let ok = panel::layered(shadow, |dc, r, dpi| draw::shadow(dc, r, dpi));
+            ShowWindow(shadow, if ok { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+    }
+}
+
+unsafe fn layout(hwnd: HWND, state: *mut State) {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        let s = |n| scale(n, dpi);
+        let region = CreateRoundRectRgn(0, 0, s(WIDTH) + 1, s(HEIGHT) + 1, s(40), s(40));
+        if SetWindowRgn(hwnd, region, 1) == 0 {
+            DeleteObject(region);
+        }
         let font = CreateFontW(
-            -scale(14, dpi),
+            -s(16),
             0,
             0,
             0,
@@ -96,306 +294,199 @@ pub(super) fn show(current: &ProxySetting) -> Result<Option<ProxySetting>, Strin
             DEFAULT_CHARSET as u32,
             0,
             0,
-            CLEARTYPE_QUALITY as u32,
+            ANTIALIASED_QUALITY as u32,
             0,
-            wide("Microsoft YaHei UI").as_ptr(),
+            wide("Consolas").as_ptr(),
         );
-
-        create_control(
-            hwnd,
-            instance,
-            "STATIC",
-            "代理服务器地址",
-            scale(30, dpi),
-            scale(28, dpi),
-            scale(500, dpi),
-            scale(24, dpi),
-            0,
-            0,
-            font,
-        );
-        state.edit = create_control(
-            hwnd,
-            instance,
-            "EDIT",
-            current.proxy_url().unwrap_or(DEFAULT_PROXY),
-            scale(30, dpi),
-            scale(63, dpi),
-            scale(510, dpi),
-            scale(26, dpi),
-            WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-            0,
-            font,
-        );
-        create_control(
-            hwnd,
-            instance,
-            "STATIC",
-            "支持 http、https、socks4 和 socks5，例如：http://127.0.0.1:10808",
-            scale(30, dpi),
-            scale(97, dpi),
-            scale(510, dpi),
-            scale(24, dpi),
-            0,
-            0,
-            font,
-        );
-        state.direct = create_control(
-            hwnd,
-            instance,
-            "BUTTON",
-            "不使用代理（直接连接）",
-            scale(30, dpi),
-            scale(130, dpi),
-            scale(250, dpi),
-            scale(30, dpi),
-            WS_TABSTOP | BS_OWNERDRAW as u32,
-            ID_DIRECT,
-            font,
-        );
-        create_control(
-            hwnd,
-            instance,
-            "BUTTON",
-            "恢复默认",
-            scale(30, dpi),
-            scale(190, dpi),
-            scale(95, dpi),
-            scale(32, dpi),
-            WS_TABSTOP | BS_PUSHBUTTON as u32,
-            ID_DEFAULT,
-            font,
-        );
-        create_control(
-            hwnd,
-            instance,
-            "BUTTON",
-            "取消",
-            scale(350, dpi),
-            scale(190, dpi),
-            scale(80, dpi),
-            scale(32, dpi),
-            WS_TABSTOP | BS_PUSHBUTTON as u32,
-            ID_CANCEL,
-            font,
-        );
-        create_control(
-            hwnd,
-            instance,
-            "BUTTON",
-            "保存并启动",
-            scale(440, dpi),
-            scale(190, dpi),
-            scale(100, dpi),
-            scale(32, dpi),
-            WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-            ID_SAVE,
-            font,
-        );
-
-        if matches!(current, ProxySetting::Direct) {
-            EnableWindow(state.edit, 0);
+        let old = (*state).font;
+        (*state).font = font;
+        for (id, _, [x, y, w, h]) in CONTROLS {
+            let child = GetDlgItem(hwnd, id as i32);
+            SendMessageW(child, WM_SETFONT, font as usize, 0);
+            SetWindowPos(
+                child,
+                null_mut(),
+                s(x),
+                s(y),
+                s(w),
+                s(h),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
-
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
-        if !matches!(current, ProxySetting::Direct) {
-            SetFocus(state.edit);
+        if !old.is_null() {
+            DeleteObject(old);
         }
-
-        let mut message: MSG = zeroed();
-        while !state.finished && GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-        DeleteObject(font);
-        Ok(state.result)
+        align_shadow(hwnd, state, true);
+        RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn create_control(
-    parent: HWND,
-    instance: HINSTANCE,
-    class: &str,
-    text: &str,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    style: u32,
-    id: u16,
-    font: HFONT,
-) -> HWND {
-    let hwnd = unsafe {
-        CreateWindowExW(
-            0,
-            wide(class).as_ptr(),
-            wide(text).as_ptr(),
-            WS_CHILD | WS_VISIBLE | style,
-            x,
-            y,
-            width,
-            height,
-            parent,
-            std::ptr::without_provenance_mut(id as usize),
-            instance,
-            null_mut(),
-        )
-    };
-    unsafe { SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1) };
-    hwnd
+unsafe extern "system" fn button_proc(
+    child: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        if matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE) {
+            let parent = GetParent(child);
+            let state = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut State;
+            if !state.is_null() {
+                let hot = if msg == WM_MOUSEMOVE { id as u16 } else { 0 };
+                if (*state).hover != hot {
+                    (*state).hover = hot;
+                    if hot != 0 {
+                        TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: child,
+                            ..zeroed()
+                        });
+                    }
+                    InvalidateRect(child, null(), 0);
+                }
+            }
+        }
+        DefSubclassProc(child, msg, w, l)
+    }
 }
 
-unsafe extern "system" fn window_proc(
-    hwnd: HWND,
-    message: u32,
-    w_param: WPARAM,
-    l_param: LPARAM,
-) -> LRESULT {
-    match message {
-        WM_COMMAND => {
-            unsafe { handle_command(hwnd, (w_param & 0xffff) as u16) };
-            0
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+        if state.is_null() {
+            return DefWindowProcW(hwnd, msg, w, l);
         }
-        WM_DRAWITEM => unsafe { draw_direct_checkbox(hwnd, l_param) },
-        WM_CLOSE => {
-            unsafe {
-                if let Some(state) = state(hwnd) {
-                    state.finished = true;
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut ps);
+                let mut r = RECT::default();
+                GetClientRect(hwnd, &mut r);
+                let focus = GetFocus() == GetDlgItem(hwnd, ID_ADDRESS as i32);
+                if draw::body(dc, r, GetDpiForWindow(hwnd), &*state, focus).is_err() {
+                    (*state).render_failed = true;
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
+                EndPaint(hwnd, &ps);
+            }
+            WM_ERASEBKGND => return 1,
+            WM_DRAWITEM => {
+                if let Some(item) = (l as *const DRAWITEMSTRUCT).as_ref()
+                    && draw::button(item, GetDpiForWindow(hwnd), &*state).is_err()
+                {
+                    (*state).render_failed = true;
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                return 1;
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+                let dc = w as HDC;
+                SetTextColor(dc, if (*state).direct { 0x998b80 } else { 0x332318 });
+                let bg = if (*state).direct { 0xfaf8f6 } else { 0xffffff };
+                SetBkColor(dc, bg);
+                SetDCBrushColor(dc, bg);
+                return GetStockObject(DC_BRUSH) as isize;
+            }
+            WM_COMMAND => {
+                let id = w as u16;
+                let event = (w >> 16) as u32;
+                if id == ID_ADDRESS {
+                    if event == EN_CHANGE {
+                        (*state).error = None;
+                    }
+                    if matches!(event, EN_CHANGE | EN_SETFOCUS | EN_KILLFOCUS) {
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                } else if event == BN_CLICKED {
+                    command(hwnd, state, id);
+                }
+            }
+            WM_LBUTTONDOWN => {
+                let dpi = GetDpiForWindow(hwnd);
+                let y = (l >> 16) as i16 as i32;
+                if y < scale(60, dpi) {
+                    SendMessageW(
+                        hwnd,
+                        WM_NCLBUTTONDOWN,
+                        HTCAPTION as usize,
+                        GetMessagePos() as isize,
+                    );
+                } else if (scale(154, dpi)..scale(196, dpi)).contains(&y) && !(*state).direct {
+                    SetFocus(GetDlgItem(hwnd, ID_ADDRESS as i32));
+                }
+            }
+            WM_SIZE if w == SIZE_MINIMIZED as usize => {
+                if !(*state).shadow.is_null() {
+                    ShowWindow((*state).shadow, SW_HIDE);
+                }
+            }
+            WM_SIZE if IsWindowVisible(hwnd) != 0 => align_shadow(hwnd, state, true),
+            WM_MOVE if IsIconic(hwnd) == 0 => align_shadow(hwnd, state, false),
+            WM_DPICHANGED => {
+                let r = &*(l as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    scale(WIDTH, w as u16 as u32),
+                    scale(HEIGHT, w as u16 as u32),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                layout(hwnd, state);
+            }
+            WM_DESTROY => {
+                (*state).finished = true;
+            }
+            _ => return DefWindowProcW(hwnd, msg, w, l),
+        }
+        0
+    }
+}
+
+unsafe fn command(hwnd: HWND, state: *mut State, id: u16) {
+    unsafe {
+        let edit = GetDlgItem(hwnd, ID_ADDRESS as i32);
+        match id {
+            ID_PROXY | ID_DIRECT | ID_DEFAULT => {
+                (*state).direct = id == ID_DIRECT;
+                (*state).error = None;
+                EnableWindow(edit, (!(*state).direct).into());
+                if id == ID_DEFAULT {
+                    SetWindowTextW(edit, wide(DEFAULT_PROXY).as_ptr());
+                }
+                if !(*state).direct {
+                    SetFocus(edit);
+                }
+                RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+            }
+            ID_CANCEL | ID_CLOSE => {
                 DestroyWindow(hwnd);
             }
-            0
-        }
-        WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
-            0
-        }
-        _ => unsafe { DefWindowProcW(hwnd, message, w_param, l_param) },
-    }
-}
-
-unsafe fn handle_command(hwnd: HWND, id: u16) {
-    let Some(state) = (unsafe { state(hwnd) }) else {
-        return;
-    };
-    match id {
-        ID_DIRECT => {
-            state.direct_checked = !state.direct_checked;
-            unsafe {
-                EnableWindow(state.edit, (!state.direct_checked).into());
-                InvalidateRect(state.direct, null(), 1);
+            ID_SAVE => {
+                let setting = if (*state).direct {
+                    Ok(ProxySetting::Direct)
+                } else {
+                    ProxySetting::proxy(window_text(edit))
+                };
+                match setting {
+                    Ok(setting) => {
+                        (*state).result = Some(setting);
+                        DestroyWindow(hwnd);
+                    }
+                    Err(error) => {
+                        (*state).error = Some(error);
+                        SetFocus(edit);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
             }
-            if !state.direct_checked {
-                unsafe { SetFocus(state.edit) };
-            }
-        }
-        ID_DEFAULT => unsafe {
-            SetWindowTextW(state.edit, wide(DEFAULT_PROXY).as_ptr());
-            state.direct_checked = false;
-            InvalidateRect(state.direct, null(), 1);
-            EnableWindow(state.edit, 1);
-            SetFocus(state.edit);
-        },
-        ID_CANCEL => unsafe {
-            state.finished = true;
-            DestroyWindow(hwnd);
-        },
-        ID_SAVE => {
-            let setting = if state.direct_checked {
-                Ok(ProxySetting::Direct)
-            } else {
-                ProxySetting::proxy(unsafe { window_text(state.edit) })
-            };
-            match setting {
-                Ok(setting) => unsafe {
-                    state.result = Some(setting);
-                    state.finished = true;
-                    DestroyWindow(hwnd);
-                },
-                Err(error) => unsafe {
-                    MessageBoxW(
-                        hwnd,
-                        wide(&error).as_ptr(),
-                        wide("代理地址无效").as_ptr(),
-                        0x10,
-                    );
-                    SetFocus(state.edit);
-                },
-            }
-        }
-        _ => {}
-    }
-}
-
-unsafe fn draw_direct_checkbox(parent: HWND, l_param: LPARAM) -> LRESULT {
-    let Some(draw) = (unsafe { (l_param as *mut DRAWITEMSTRUCT).as_ref() }) else {
-        return 0;
-    };
-    let Some(state) = (unsafe { state(parent) }) else {
-        return 0;
-    };
-    if draw.hwndItem != state.direct {
-        return 0;
-    }
-
-    unsafe {
-        FillRect(draw.hDC, &draw.rcItem, GetSysColorBrush(COLOR_BTNFACE));
-
-        let box_size = scale(18, state.dpi);
-        let box_top = draw.rcItem.top + (draw.rcItem.bottom - draw.rcItem.top - box_size) / 2;
-        let mut checkbox = RECT {
-            left: draw.rcItem.left,
-            top: box_top,
-            right: draw.rcItem.left + box_size,
-            bottom: box_top + box_size,
-        };
-        let mut checkbox_state = DFCS_BUTTONCHECK;
-        if state.direct_checked {
-            checkbox_state |= DFCS_CHECKED;
-        }
-        if draw.itemState & ODS_SELECTED != 0 {
-            checkbox_state |= DFCS_PUSHED;
-        }
-        DrawFrameControl(draw.hDC, &mut checkbox, DFC_BUTTON, checkbox_state);
-
-        let font = SendMessageW(draw.hwndItem, WM_GETFONT, 0, 0) as HFONT;
-        let old_font = SelectObject(draw.hDC, font);
-        SetBkMode(draw.hDC, TRANSPARENT as i32);
-        SetTextColor(draw.hDC, GetSysColor(COLOR_BTNTEXT));
-        let label = wide("不使用代理（直接连接）");
-        let mut text_rect = RECT {
-            left: checkbox.right + scale(8, state.dpi),
-            top: draw.rcItem.top,
-            right: draw.rcItem.right,
-            bottom: draw.rcItem.bottom,
-        };
-        DrawTextW(
-            draw.hDC,
-            label.as_ptr(),
-            (label.len() - 1) as i32,
-            &mut text_rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        SelectObject(draw.hDC, old_font);
-
-        if draw.itemState & ODS_FOCUS != 0 {
-            let focus = RECT {
-                left: text_rect.left - scale(3, state.dpi),
-                top: text_rect.top + scale(2, state.dpi),
-                right: text_rect.right,
-                bottom: text_rect.bottom - scale(2, state.dpi),
-            };
-            DrawFocusRect(draw.hDC, &focus);
+            _ => {}
         }
     }
-    1
-}
-
-unsafe fn state(hwnd: HWND) -> Option<&'static mut State> {
-    let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut State;
-    unsafe { pointer.as_mut() }
 }
 
 unsafe fn window_text(hwnd: HWND) -> String {

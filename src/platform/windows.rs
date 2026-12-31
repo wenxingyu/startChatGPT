@@ -2,6 +2,7 @@
 mod launcher;
 mod memory;
 mod packaged;
+mod panel;
 mod process;
 mod settings;
 mod splash;
