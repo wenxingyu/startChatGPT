@@ -65,7 +65,11 @@ fn run() -> Result<(), String> {
         arguments.push(argument.into());
     }
     arguments.extend(options.forwarded);
-    packaged::activate(&app.aumid, &arguments)?;
+    if let Some(proxy) = proxy_setting.proxy_url() {
+        packaged::launch_with_proxy(&app.aumid, &arguments, proxy)?;
+    } else {
+        packaged::activate(&app.aumid, &arguments)?;
+    }
 
     let started = Instant::now();
     let timeout = Duration::from_secs(60);

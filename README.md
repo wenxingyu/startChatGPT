@@ -7,7 +7,8 @@
 并显示当前 Codex CLI 账户的剩余额度。
 
 Windows 版自动找到最新版 `OpenAI.Codex` 中的 ChatGPT，升级后不需要重新修改快捷方式。
-启动器读取当前用户注册的应用包，通过 Windows 应用激活接口启动 ChatGPT 并传递代理参数。
+启动器读取当前用户注册的应用包，启用代理时通过包内注册的 chatgpt-desktop.exe 别名传递启动参数和代理环境变量，供 Local Work 等子进程使用。
+直连模式沿用 Windows 应用激活接口。切换代理后请完全退出 ChatGPT 再启动。
 不会直接运行 WindowsApps 中的 EXE，避免新版 ChatGPT 报“该进程没有程序包标识符”。
 
 macOS 版使用原生 AppKit 设置窗口和菜单栏额度显示，查找 `/Applications` 或

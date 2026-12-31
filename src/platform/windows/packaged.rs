@@ -53,6 +53,38 @@ if (!$a) { throw 'ChatGPT application entry was not found in the package manifes
     })
 }
 
+// COM activation accepts arguments but cannot supply Local Work's environment.
+// Use the package-specific alias to retain identity without relying on PATH.
+fn proxy_command(root: PathBuf, family: &str, arguments: &[OsString], proxy: &str) -> Command {
+    let alias = root
+        .join("Microsoft/WindowsApps")
+        .join(family)
+        .join("chatgpt-desktop.exe");
+    let mut command = Command::new(alias);
+    command.args(arguments);
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        command.env(key, proxy);
+    }
+    command
+}
+
+pub(super) fn launch_with_proxy(
+    aumid: &str,
+    arguments: &[OsString],
+    proxy: &str,
+) -> Result<(), String> {
+    let root = std::env::var_os("LOCALAPPDATA").ok_or("找不到 LOCALAPPDATA 目录")?;
+    let (family, _) = aumid.split_once('!').ok_or("ChatGPT 应用标识符无效")?;
+    proxy_command(root.into(), family, arguments, proxy)
+        .spawn()
+        .map_err(|error| {
+            format!(
+                "无法通过 chatgpt-desktop.exe 启动 ChatGPT，请检查 Windows 应用执行别名：{error}"
+            )
+        })?;
+    Ok(())
+}
+
 struct ComApartment;
 impl Drop for ComApartment {
     fn drop(&mut self) {
@@ -145,6 +177,29 @@ mod tests {
                 assert_eq!(actual, expected.encode_wide().collect::<Vec<_>>());
             }
             LocalFree(Some(HLOCAL(argv.cast())));
+        }
+    }
+
+    #[test]
+    fn proxy_launch_uses_package_alias_and_child_environment() {
+        let url = "http://127.0.0.1:18080";
+        let args = [
+            OsString::from(format!("--proxy-server={url}")),
+            "a b".into(),
+        ];
+        let cmd = proxy_command(r"C:\Local".into(), "OpenAI.Codex_test", &args, url);
+        assert_eq!(
+            std::path::Path::new(cmd.get_program()),
+            std::path::Path::new(
+                r"C:\Local\Microsoft\WindowsApps\OpenAI.Codex_test\chatgpt-desktop.exe"
+            )
+        );
+        assert!(cmd.get_args().eq(args.iter()));
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            assert!(
+                cmd.get_envs()
+                    .any(|(k, v)| k == name && v == Some(url.as_ref()))
+            );
         }
     }
 
